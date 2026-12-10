@@ -1,0 +1,315 @@
+import { useEffect, useState } from 'react';
+import { getContas } from '../services/contaService';
+import { getTransacoes, criarTransacao, editarTransacao, excluirTransacao } from '../services/transacaoService';
+import formatCurrency from '../utils/formatCurrency';
+import formatDate, { toInputDate } from '../utils/formatDate';
+import ModalConfirmacao from '../components/ModalConfirmacao';
+import FormTransacao from '../components/FormTransacao'; 
+
+const CATEGORIAS = ['Alimentação', 'Moradia', 'Transporte', 'Saúde', 'Lazer', 'Educação', 'Salário', 'Outros'];
+const MESES = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+const FILTROS_INICIAIS = { tipo: '', mes: '', ano: '', categoria: '' };
+
+function formVazio() {
+  return {
+    conta: '',
+    descricao: '',
+    valor: '',
+    tipo: 'DESPESA',
+    categoria: '',
+    data_transacao: toInputDate(new Date()),
+    forma_pag: '',
+  };
+}
+
+function useDebounce(valor, atraso = 450) {
+  const [debounced, setDebounced] = useState(valor);
+  useEffect(() => {
+    const id = setTimeout(() => setDebounced(valor), atraso);
+    return () => clearTimeout(id);
+  }, [valor, atraso]);
+  return debounced;
+}
+
+function extrairErros(err) {
+  const data = err.response?.data;
+  if (!err.response) return ['Não foi possível conectar ao servidor'];
+  if (data && typeof data === 'object') {
+    const mensagens = Object.entries(data).flatMap(([campo, valor]) => {
+      const texto = Array.isArray(valor) ? valor.join(' ') : String(valor);
+      return campo === 'detail' || campo === 'non_field_errors' ? texto : `${campo}: ${texto}`;
+    });
+    if (mensagens.length) return mensagens;
+  }
+  return ['Erro ao salvar. Tente novamente'];
+}
+
+function validar(form) {
+  const erros = [];
+  if (!form.conta) erros.push('Selecione uma conta');
+  if (!form.descricao.trim()) erros.push('Informe a descrição');
+  if (!(Number(form.valor) > 0)) erros.push('O valor deve ser maior que zero');
+  if (!form.categoria.trim()) erros.push('Informe a categoria');
+  if (!form.data_transacao) erros.push('Informe a data');
+  if (!form.forma_pag.trim()) erros.push('Informe a forma de pagamento');
+  return erros;
+}
+
+export default function Transacoes() {
+  const [transacoes, setTransacoes] = useState([]);
+  const [contas, setContas] = useState([]);
+  const [contasOk, setContasOk] = useState(false);
+  const [carregando, setCarregando] = useState(true);
+  const [erroLista, setErroLista] = useState('');
+
+  const [filtros, setFiltros] = useState(FILTROS_INICIAIS);
+  const [versao, setVersao] = useState(0);
+  const anoDebounced = useDebounce(filtros.ano);
+  const categoriaDebounced = useDebounce(filtros.categoria.trim());
+
+  const [modalAberto, setModalAberto] = useState(false);
+  const [editando, setEditando] = useState(null);
+  const [form, setForm] = useState(formVazio());
+  const [errosForm, setErrosForm] = useState([]);
+  const [salvando, setSalvando] = useState(false);
+
+  const [transacaoExcluindo, setTransacaoExcluindo] = useState(null);
+  const [excluindo, setExcluindo] = useState(false);
+
+  useEffect(() => {
+    let ativo = true;
+    async function carregarContas() {
+      try {
+        const lista = await getContas();
+        if (ativo) { setContas(lista); setContasOk(true); }
+      } catch { if (ativo) setErroLista('Não foi possível carregar as contas'); }
+    }
+    carregarContas();
+    return () => { ativo = false; };
+  }, []);
+
+  useEffect(() => {
+    let ativo = true;
+    async function carregarTransacoes() {
+      setCarregando(true); setErroLista('');
+      const params = {};
+      if (filtros.tipo) params.tipo = filtros.tipo;
+      if (filtros.mes) params.mes = filtros.mes;
+      if (/^\d{4}$/.test(anoDebounced)) params.ano = anoDebounced;
+      if (categoriaDebounced) params.categoria = categoriaDebounced;
+
+      try {
+        const lista = await getTransacoes(params);
+        if (ativo) setTransacoes(lista);
+      } catch { if (ativo) setErroLista('Não foi possível carregar as transações'); } 
+      finally { if (ativo) setCarregando(false); }
+    }
+    carregarTransacoes();
+    return () => { ativo = false; };
+  }, [filtros.tipo, filtros.mes, anoDebounced, categoriaDebounced, versao]);
+
+  function mudarFiltro(e) { setFiltros({ ...filtros, [e.target.name]: e.target.value }); }
+  function limparFiltros() { setFiltros(FILTROS_INICIAIS); }
+  const temFiltro = Object.values(filtros).some(Boolean);
+
+  function nomeDaConta(id) {
+    const conta = contas.find((c) => c.id === id);
+    return conta ? `${conta.banco} - ${conta.numero}` : 'Conta removida';
+  }
+
+  async function atualizarContas() {
+    try { const lista = await getContas(); setContas(lista); } catch { /* mantém */ }
+  }
+
+  function abrirNova() {
+    setEditando(null);
+    setForm({ ...formVazio(), conta: contas.length === 1 ? String(contas[0].id) : '' });
+    setErrosForm([]);
+    setModalAberto(true);
+  }
+
+  function abrirEdicao(t) {
+    setEditando(t);
+    setForm({
+      conta: String(t.conta),
+      descricao: t.descricao,
+      valor: String(t.valor),
+      tipo: t.tipo,
+      categoria: t.categoria,
+      data_transacao: t.data_transacao,
+      forma_pag: t.forma_pag,
+    });
+    setErrosForm([]);
+    setModalAberto(true);
+  }
+
+  function fecharModal() { if (salvando) return; setModalAberto(false); }
+  function handleChange(e) { setForm({ ...form, [e.target.name]: e.target.value }); }
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    const erros = validar(form);
+    if (erros.length) { setErrosForm(erros); return; }
+
+    const dados = {
+      conta: Number(form.conta),
+      descricao: form.descricao.trim(),
+      valor: form.valor,
+      tipo: form.tipo,
+      categoria: form.categoria.trim(),
+      data_transacao: form.data_transacao,
+      forma_pag: form.forma_pag.trim(),
+    };
+
+    setErrosForm([]);
+    setSalvando(true);
+    try {
+      if (editando) { await editarTransacao(editando.id, dados); } 
+      else { await criarTransacao(dados); }
+      setModalAberto(false);
+      setVersao((v) => v + 1);
+      atualizarContas();
+    } catch (err) { setErrosForm(extrairErros(err)); } 
+    finally { setSalvando(false); }
+  }
+
+  function handleExcluir(t) {
+    setTransacaoExcluindo(t);
+  }
+
+  async function confirmarExclusao() {
+    if (!transacaoExcluindo) return;
+    setExcluindo(true);
+    try {
+      await excluirTransacao(transacaoExcluindo.id);
+      setTransacoes(transacoes.filter((x) => x.id !== transacaoExcluindo.id));
+      atualizarContas();
+      setTransacaoExcluindo(null);
+    } catch {
+      window.alert('Não foi possível excluir a transação');
+    } finally {
+      setExcluindo(false);
+    }
+  }
+
+  const semContas = contasOk && contas.length === 0;
+
+  return (
+    <div className="pagina">
+      <div className="pagina-cabecalho">
+        <h1 className="pagina-titulo">Transações</h1>
+        <button type="button" className="btn btn-primario" onClick={abrirNova} disabled={!contasOk || contas.length === 0}>
+          + Nova transação
+        </button>
+      </div>
+
+      <section className="filtros">
+        <div className="filtro-campo">
+          <label htmlFor="filtro-tipo">Tipo</label>
+          <select id="filtro-tipo" name="tipo" value={filtros.tipo} onChange={mudarFiltro}>
+            <option value="">Todas</option>
+            <option value="RECEITA">Receitas</option>
+            <option value="DESPESA">Despesas</option>
+          </select>
+        </div>
+
+        <div className="filtro-campo">
+          <label htmlFor="filtro-mes">Mês</label>
+          <select id="filtro-mes" name="mes" value={filtros.mes} onChange={mudarFiltro}>
+            <option value="">Todos</option>
+            {MESES.map((nome, i) => <option key={nome} value={i + 1}>{nome}</option>)}
+          </select>
+        </div>
+
+        <div className="filtro-campo">
+          <label htmlFor="filtro-ano">Ano</label>
+          <input id="filtro-ano" name="ano" type="number" min="2000" max="2100" placeholder="ex: 2026" value={filtros.ano} onChange={mudarFiltro} />
+        </div>
+
+        <div className="filtro-campo">
+          <label htmlFor="filtro-categoria">Categoria</label>
+          <input id="filtro-categoria" name="categoria" type="text" list="filtro-categorias" placeholder="ex: Alimentação" value={filtros.categoria} onChange={mudarFiltro} />
+          <datalist id="filtro-categorias">
+            {CATEGORIAS.map((c) => <option key={c} value={c} />)}
+          </datalist>
+        </div>
+
+        <button type="button" className="btn btn-secundario filtro-limpar" onClick={limparFiltros} disabled={!temFiltro}>
+          Limpar filtros
+        </button>
+      </section>
+
+      {carregando && <p className="dashboard-aviso">Carregando...</p>}
+      {erroLista && <p className="dashboard-aviso dashboard-erro">{erroLista}</p>}
+
+      {semContas && !temFiltro && !carregando && (
+        <p className="dashboard-vazio">Cadastre uma conta na tela de Contas antes de lançar transações</p>
+      )}
+
+      {!carregando && !erroLista && transacoes.length === 0 && !(semContas && !temFiltro) && (
+        <p className="dashboard-vazio">{temFiltro ? 'Nenhuma transação encontrada com esses filtros' : 'Nenhuma transação cadastrada ainda'}</p>
+      )}
+
+      {!carregando && !erroLista && transacoes.length > 0 && (
+        <p className="transacoes-contagem">{transacoes.length} {transacoes.length === 1 ? 'transação' : 'transações'}</p>
+      )}
+
+      {!carregando && (
+        <section className="transacoes-lista">
+          {transacoes.map((t) => (
+            <article key={t.id} className="transacao-card">
+              <div className="transacao-info">
+                <span className="transacao-descricao">{t.descricao}</span>
+                <span className="transacao-data">{formatDate(t.data_transacao)} • {nomeDaConta(t.conta)}</span>
+                <div className="transacao-tags">
+                  <span className="transacao-tag">{t.categoria}</span>
+                  <span className="transacao-tag">{t.forma_pag}</span>
+                </div>
+              </div>
+
+              <div className="transacao-lado">
+                <span className={`transacao-valor transacao-${t.tipo.toLowerCase()}`}>
+                  {t.tipo === 'DESPESA' ? '- ' : '+ '}{formatCurrency(t.valor)}
+                </span>
+                <div className="transacao-acoes">
+                  <button type="button" className="btn btn-secundario btn-pequeno" onClick={() => abrirEdicao(t)}>Editar</button>
+                  <button type="button" className="btn btn-perigo btn-pequeno" onClick={() => handleExcluir(t)}>Excluir</button>
+                </div>
+              </div>
+            </article>
+          ))}
+        </section>
+      )}
+
+      {modalAberto && (
+        <div className="modal-fundo" onClick={fecharModal}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2 className="modal-titulo">{editando ? 'Editar transação' : 'Nova transação'}</h2>
+            
+            {/* Forms Transação*/}
+            <FormTransacao 
+              form={form}
+              handleChange={handleChange}
+              handleSubmit={handleSubmit}
+              errosForm={errosForm}
+              salvando={salvando}
+              contas={contas}
+              editando={editando}
+              fecharModal={fecharModal}
+            />
+            
+          </div>
+        </div>
+      )}
+
+      <ModalConfirmacao 
+        aberto={!!transacaoExcluindo}
+        titulo="Excluir transação"
+        mensagem={`Tem certeza que deseja excluir a transação "${transacaoExcluindo?.descricao}"?`}
+        onConfirmar={confirmarExclusao}
+        onCancelar={() => setTransacaoExcluindo(null)}
+        carregando={excluindo}
+      />
+    </div>
+  );
+}
